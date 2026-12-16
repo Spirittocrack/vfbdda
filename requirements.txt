@@ -1,0 +1,29 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+# What `pip install .` needs. Generated from uv.lock, which is the source of truth:
+#     uv export --no-dev --no-emit-project --no-hashes
+#
+# Optional features live in extras, not here. Install the ones you use:
+#     pip install 'bitra[data,openai]'       # Parquet, OpenAI-compatible models
+#     pip install 'bitra[anthropic,google]'   # other model vendors
+#     pip install 'bitra[mcp,shadow]'         # MCP server, live public feed
+#
+# To reproduce a run exactly, use `uv sync --locked --all-extras` rather than this file.
+
+markdown-it-py==4.2.0
+    # via rich
+mdurl==0.1.2
+    # via markdown-it-py
+numpy==2.4.6 ; python_full_version < '3.12'
+    # via bitra
+numpy==2.5.3 ; python_full_version >= '3.12'
+    # via bitra
+prompt-toolkit==3.0.53
+    # via bitra
+pygments==2.21.0
+    # via rich
+rich==15.0.0
+    # via bitra
+tzdata==2026.6 ; sys_platform == 'win32'
+    # via bitra
+wcwidth==0.9.4
+    # via prompt-toolkit

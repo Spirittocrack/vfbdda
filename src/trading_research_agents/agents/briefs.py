@@ -1,0 +1,442 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"""What each agent is handed: figures the system computed from one snapshot, and nothing else.
+
+An agent that adds up bars itself will eventually add them up wrong, and nobody will know which
+call it happened on. So the arithmetic is here, in one place, with tests, and the model receives
+the result. That also keeps the prompt short, which is most of what a token bill is made of.
+
+Every brief says where its numbers came from and how old they are, because an agent that cannot
+see the age of a price cannot be careful with it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
+
+from trading_research_agents.agents.structure_lead.tools import Features, features
+from trading_research_agents.data.dated_text import Event
+from trading_research_agents.data.schema import Candle, Direction
+from trading_research_agents.data.series import Series
+from trading_research_agents.data.sources.base import Fetched, OrderBook
+from trading_research_agents.envelope.model import Channel
+from trading_research_agents.execution.pretrade import (
+    PreTradeCost,
+    PreTradeError,
+    horizon_seconds,
+    interval_seconds,
+    pre_trade_cost,
+)
+from trading_research_agents.execution.regime import RegimeRule, label
+from trading_research_agents.readings import MACRO, ONCHAIN, SENTIMENT
+from trading_research_agents.readings.macro import macro_brief, returns_from_closes
+from trading_research_agents.readings.onchain import onchain_brief
+from trading_research_agents.readings.sentiment import sentiment_brief
+from trading_research_agents.store.snapshot import Snapshot
+from trading_research_agents.strategy.core import Bar
+
+NS_PER_S = 1_000_000_000
+# Depth beyond the first levels is mostly orders nobody expects to fill; the imbalance that moves a
+# short-horizon price sits near the touch.
+IMBALANCE_LEVELS = 10
+
+
+class BriefError(ValueError):
+    """The snapshot does not carry what this brief needs. The caller decides what that means."""
+
+
+def bars_of(candles: list[Candle], interval_s: int) -> list[Bar]:
+    """Candles to the runtime's bars, so one set of feature code serves replay and live alike."""
+    interval_ns = interval_s * NS_PER_S
+    out = []
+    for candle in candles:
+        end_ns = candle.start_ns + interval_ns
+        if candle.volume <= 0:
+            # A venue may publish an interval nobody traded in. It is an empty bar, as in a replay,
+            # never one filled from its own flat prices.
+            out.append(
+                Bar(
+                    start_ns=candle.start_ns,
+                    end_ns=end_ns,
+                    open=None,
+                    high=None,
+                    low=None,
+                    close=None,
+                    volume=Decimal(0),
+                    trades=0,
+                )
+            )
+            continue
+        out.append(
+            Bar(
+                start_ns=candle.start_ns,
+                end_ns=end_ns,
+                open=candle.open,
+                high=candle.high,
+                low=candle.low,
+                close=candle.close,
+                volume=candle.volume,
+                trades=max(candle.trades, 1),
+            )
+        )
+    return out
+
+
+@dataclass(frozen=True)
+class DataBrief:
+    """What this cycle is working from: every value, its source, its tier and its age."""
+
+    instrument: str
+    values: dict[str, dict[str, Any]]
+    refused: dict[str, str]
+    stale: list[str]
+
+    def record(self) -> dict[str, Any]:
+        return {
+            "instrument": self.instrument,
+            "values": self.values,
+            "refused": self.refused,
+            "stale": self.stale,
+        }
+
+
+def data_brief(snapshot: Snapshot, *, now: float | None = None) -> DataBrief:
+    record = snapshot.record(now)
+    return DataBrief(
+        instrument=snapshot.instrument,
+        values={
+            kind: {
+                "source": value["source"],
+                "tier": value["tier"],
+                "age_s": value["age_s"],
+                # A candle is aged from its close, so a bar's own length is part of a fresh age.
+                **({"interval_s": value["interval_s"]} if "interval_s" in value else {}),
+            }
+            for kind, value in record["values"].items()
+        },
+        refused=dict(record["refused"]),
+        stale=list(record["stale"]),
+    )
+
+
+@dataclass(frozen=True)
+class TechnicalBrief:
+    """The figures the structure lead decides from, and the market state around them."""
+
+    instrument: str
+    interval_s: int
+    bars: int
+    features: Features
+    spread_bps: str | None
+    funding_rate: str | None
+    age_s: float
+    mechanism: str
+    regime: str = "mixed"
+    book_imbalance: str | None = None
+    timeframes: Mapping[str, Mapping[str, Any]] | None = None
+    open_interest: Mapping[str, Any] | None = None
+
+    def record(self) -> dict[str, Any]:
+        out = {
+            "instrument": self.instrument,
+            "interval_s": self.interval_s,
+            "bars": self.bars,
+            "mechanism": self.mechanism,
+            "age_s": self.age_s,
+            "spread_bps": self.spread_bps,
+            "funding_rate": self.funding_rate,
+            **self.features.record(),
+            "regime": self.regime,
+        }
+        if self.book_imbalance is not None:
+            out["book_imbalance"] = self.book_imbalance
+        if self.timeframes:
+            out["timeframes"] = {k: dict(v) for k, v in self.timeframes.items()}
+        if self.open_interest:
+            out["open_interest"] = dict(self.open_interest)
+        return out
+
+
+def structure_brief(
+    snapshot: Snapshot,
+    *,
+    mechanism: str,
+    interval_s: int = 60,
+    lookback_bars: int = 60,
+    now: float | None = None,
+    rule: RegimeRule | None = None,
+    context: Mapping[int, Fetched] | None = None,
+    previous_open_interest: Mapping[str, Any] | None = None,
+) -> TechnicalBrief:
+    """Features from the closed candles in the snapshot, with the market state around them.
+
+    `context` is the higher timeframes' candles and `previous_open_interest` the open interest the
+    last snapshot of this instrument recorded. Both are optional; a missing piece is left out, never
+    estimated. Nothing another analyst reads or says is in here: the readings are weighed by the
+    system.
+    """
+    rule = rule or RegimeRule()
+    if lookback_bars < 2:
+        raise BriefError("lookback_bars is at least 2")
+    try:
+        fetched = snapshot.get("ohlcv")
+    except KeyError as exc:
+        raise BriefError(str(exc)) from exc
+    candles = list(fetched.value)
+    if len(candles) < 2:
+        raise BriefError(f"{snapshot.instrument}: fewer than two candles in the snapshot")
+    window = bars_of(candles[-lookback_bars:], interval_s)
+    computed = features(window)
+    if computed is None:
+        raise BriefError(f"{snapshot.instrument}: the candles carry no usable features")
+    spread = None
+    imbalance = None
+    if "orderbook" in snapshot.values:
+        book = snapshot.get("orderbook").value
+        spread = str(book.spread_bps.quantize(Decimal("0.01")))
+        imbalance = book_imbalance(book)
+    funding = None
+    if "funding" in snapshot.values:
+        funding = str(snapshot.get("funding").value)
+    frames = {
+        interval_name(seconds): frame
+        for seconds, candles in sorted((context or {}).items())
+        if (frame := timeframe_figures(candles, seconds, rule, lookback_bars, now)) is not None
+    }
+    held = None
+    if "open_interest" in snapshot.values and previous_open_interest:
+        held = open_interest_change(snapshot.get("open_interest"), previous_open_interest)
+    return TechnicalBrief(
+        instrument=snapshot.instrument,
+        interval_s=interval_s,
+        bars=len(window),
+        features=computed,
+        spread_bps=spread,
+        funding_rate=funding,
+        age_s=fetched.age_s(now),
+        mechanism=mechanism,
+        regime=label(computed.trend_strength, computed.window_move_bps, rule),
+        book_imbalance=imbalance,
+        timeframes=frames or None,
+        open_interest=held,
+    )
+
+
+def interval_name(seconds: int) -> str:
+    for size, unit in ((86_400, "d"), (3_600, "h"), (60, "m")):
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+def timeframe_figures(
+    fetched: Fetched, seconds: int, rule: RegimeRule, lookback_bars: int, now: float | None
+) -> dict[str, Any] | None:
+    """One higher timeframe, reduced to where it is going and where the close sits in it."""
+    candles = list(fetched.value)[-lookback_bars:]
+    computed = features(bars_of(candles, seconds)) if len(candles) >= 2 else None
+    if computed is None:
+        return None
+    shown = computed.record()
+    return {
+        "bars": computed.bars,
+        "window_move_bps": shown["window_move_bps"],
+        "zscore": shown["zscore"],
+        "position_in_range": shown["position_in_range"],
+        "trend_strength": shown["trend_strength"],
+        "regime": label(computed.trend_strength, computed.window_move_bps, rule),
+        "structure": (shown["market_structure"] or {}).get("trend"),
+        "structure_event": (shown["market_structure"] or {}).get("event"),
+        "age_s": fetched.age_s(now),
+    }
+
+
+def book_imbalance(book: OrderBook, levels: int = IMBALANCE_LEVELS) -> str | None:
+    """Resting bids against resting asks near the touch, in [-1, 1]; positive leans to the bid."""
+    bids = sum((level.size for level in book.bids[:levels]), Decimal(0))
+    asks = sum((level.size for level in book.asks[:levels]), Decimal(0))
+    total = bids + asks
+    if total <= 0:
+        return None
+    return str(((bids - asks) / total).quantize(Decimal("0.001")))
+
+
+def open_interest_change(current: Fetched, previous: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The change since the last snapshot that recorded it, on the same field, or nothing.
+
+    A venue that answered the same bucket twice has said nothing new, so that is left out rather
+    than reported as a flat zero.
+    """
+    try:
+        then_ns = int(previous.get("as_of") or 0)
+    except (TypeError, ValueError):
+        return None
+    if then_ns <= 0 or current.as_of_ns <= then_ns:
+        return None
+    for name in ("amount", "value"):
+        now_raw, then_raw = current.detail.get(name), previous.get(name)
+        if now_raw is None or then_raw is None:
+            continue
+        try:
+            before, after = Decimal(str(then_raw)), Decimal(str(now_raw))
+        except ArithmeticError:
+            # A record on disk is read back, not trusted; one that does not parse says nothing.
+            return None
+        if not before.is_finite() or not after.is_finite() or before <= 0:
+            return None
+        return {
+            "change_pct": str(((after / before - 1) * 100).quantize(Decimal("0.01"))),
+            "since_s": round((current.as_of_ns - then_ns) / NS_PER_S),
+            "measured_in": "contracts" if name == "amount" else "quote",
+        }
+    return None
+
+
+def reference_returns(snapshot: Snapshot) -> tuple[list[int], list[float]]:
+    """The instrument's own closes from this snapshot, for correlations measured on the operator's
+    data rather than on a vendor's claim about it."""
+    if "ohlcv" not in snapshot.values:
+        return [], []
+    candles = list(snapshot.get("ohlcv").value)
+    times = [c.start_ns for c in candles]
+    closes = [float(c.close) for c in candles]
+    return times, returns_from_closes(times, closes)
+
+
+def reading_brief(
+    reading: str,
+    snapshot: Snapshot,
+    *,
+    series: Sequence[Series] = (),
+    events: Sequence[Event] = (),
+    at_ns: int | None = None,
+) -> dict[str, Any]:
+    """The figures of one reading: macro and news, on-chain, or sentiment.
+
+    All three read series the operator mapped in, through the same engine and the same as-of rule,
+    so a value is never used before the moment it was published. A reading with nothing declared
+    still has figures, and they say there was nothing: that is a state an operator must be able to
+    see, not a gap to fill with a comfortable number.
+    """
+    moment = at_ns if at_ns is not None else _snapshot_time(snapshot)
+    times, returns = reference_returns(snapshot)
+    if reading == MACRO:
+        brief = macro_brief(series, at_ns=moment, times_ns=times, returns=returns, events=events)
+    elif reading == ONCHAIN:
+        brief = onchain_brief(series, at_ns=moment, times_ns=times, returns=returns)
+    elif reading == SENTIMENT:
+        brief = sentiment_brief(series, at_ns=moment, times_ns=times, returns=returns, notes=events)
+    else:
+        raise BriefError(f"{reading} is not a reading")
+    brief["instrument"] = snapshot.instrument
+    brief["declared_series"] = [s.name for s in series]
+    _scope_rows(brief, series, snapshot.instrument)
+    return brief
+
+
+QUOTE_SUFFIXES = ("USDT", "USDC", "BUSD", "USD", "PERP")
+
+
+def base_of(instrument: str) -> str:
+    """The asset an instrument is on: BTCUSDT is BTC. A name with no known quote is its own base."""
+    name = instrument.upper()
+    if "/" in name:
+        return name.partition("/")[0]
+    for separator in ("-", "_"):
+        if separator in name:
+            return name.partition(separator)[0]
+    for quote in QUOTE_SUFFIXES:
+        if name.endswith(quote) and len(name) > len(quote):
+            return name[: -len(quote)]
+    return name
+
+
+def _scope_rows(brief: dict[str, Any], series: Sequence[Series], instrument: str) -> None:
+    """Mark each row with the asset it is about and how much it counts for this instrument."""
+    specs = {s.spec.name: s.spec for s in series}
+    here = base_of(instrument)
+    for row in brief.get("series") or []:
+        spec = specs.get(str(row.get("series")))
+        if spec is None or not spec.asset:
+            continue
+        row["asset"] = spec.asset
+        if spec.asset != here:
+            row["counts"] = str(spec.elsewhere)
+
+
+def _snapshot_time(snapshot: Snapshot) -> int:
+    """The moment a cycle is deciding at: the newest market time any value in it carries."""
+    if not snapshot.values:
+        raise BriefError(f"{snapshot.instrument}: the snapshot is empty")
+    return max(f.as_of_ns for f in snapshot.values.values())
+
+
+@dataclass(frozen=True)
+class CostBrief:
+    """What a round trip would cost right now, per component, at the declared size."""
+
+    instrument: str
+    direction: str
+    size: str
+    cost: PreTradeCost
+
+    def record(self) -> dict[str, Any]:
+        return {
+            "instrument": self.instrument,
+            "direction": self.direction,
+            "size": self.size,
+            **self.cost.record(),
+        }
+
+
+def cost_brief(
+    snapshot: Snapshot,
+    *,
+    channel: Channel,
+    size: Decimal,
+    direction: Direction,
+    horizon_bars: int,
+    bar_interval_s: int = 60,
+    settlement_interval_s: int = 28_800,
+    latency_slippage_bps: Decimal = Decimal(0),
+) -> CostBrief:
+    """The pre-trade cost from this snapshot's book, refused outright when there is no book."""
+    if "orderbook" not in snapshot.values:
+        raise BriefError(
+            f"{snapshot.instrument}: no book in the snapshot, so no cost can be priced; "
+            f"{snapshot.refused.get('orderbook', 'the chain did not run')}"
+        )
+    book = snapshot.get("orderbook").value
+    if not isinstance(book, OrderBook):
+        raise BriefError(f"{snapshot.instrument}: the book in the snapshot is not a book")
+    funding = snapshot.get("funding").value if "funding" in snapshot.values else None
+    interval_source = "[run].settlement_interval_s; the venue reported no interval"
+    if funding is not None:
+        # The venue's own interval for this instrument wins over the declared default: 40 to 58% of
+        # the perpetuals on six venues settled every four hours on 2026-10-21, and one venue hourly.
+        detail = getattr(snapshot.get("funding"), "detail", None) or {}
+        venue_s = interval_seconds(str(detail.get("interval", "")))
+        if venue_s is not None:
+            settlement_interval_s, interval_source = venue_s, "the venue's interval"
+    try:
+        cost = pre_trade_cost(
+            channel=channel,
+            book=book,
+            size=size,
+            direction=direction,
+            horizon_s=horizon_seconds(horizon_bars, bar_interval_s),
+            funding_rate=funding,
+            settlement_interval_s=settlement_interval_s,
+            latency_slippage_bps=latency_slippage_bps,
+            interval_source=interval_source,
+        )
+    except PreTradeError as exc:
+        raise BriefError(f"{snapshot.instrument}: {exc}") from exc
+    return CostBrief(
+        instrument=snapshot.instrument,
+        direction=direction.value,
+        size=str(size),
+        cost=cost,
+    )

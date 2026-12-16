@@ -1,0 +1,46 @@
+# Keys. The example is committed; the real file never is.
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+
+# Environments and tooling caches
+.venv/
+.uv-cache/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+.coverage
+coverage.xml
+htmlcov/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local research artefacts. Ledgers and datasets are published deliberately, never by accident.
+*.duckdb
+*.parquet
+ledger.jsonl
+/data/
+/reference
+
+# Run directories are research artefacts; evidence is copied out deliberately.
+runs/
+.tra-history
+
+# Documentation site: dependencies and build output
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/

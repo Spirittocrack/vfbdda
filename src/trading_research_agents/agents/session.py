@@ -1,0 +1,503 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+"""One research session in the sandbox, in a fixed order, everything written down.
+
+    figures (code) -> screen (rule) -> [macro] -> [onchain] -> one replay per kept instrument,
+                      the structure lead as its core -> risk (rule) -> allocation (rule) -> auditor
+
+The structure lead is the only model that decides inside a run, as the decision core of a replay
+over recorded trades. What to screen, whether the evidence holds and how to split the allocation
+are written rules in `session_rules`: the same answer every time, at no cost, each naming the
+figure that decided it. A risk ruling is applied through the action surface, which can only make
+the next session safer. The auditor reads it all, including what every call cost.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from trading_research_agents.agents import auditor
+from trading_research_agents.agents.auditor.tools import audit_brief
+from trading_research_agents.agents.react import ToolLoopError, run_tool_loop
+from trading_research_agents.agents.roles import RoleError, prompt
+from trading_research_agents.agents.run_measures import risk_brief
+from trading_research_agents.agents.screen_figures import ScreenFigures, screen_figures
+from trading_research_agents.agents.session_replay import _report_from_disk, replay_instrument
+from trading_research_agents.agents.session_rules import (
+    RiskRuling,
+    allocate_evenly,
+    risk_by_rule,
+    screen_by_rule,
+)
+from trading_research_agents.agents.strategy import MAX_FAILURES_IN_A_ROW, AgentStrategy
+from trading_research_agents.chain import cost_floor, load_observation, observe
+from trading_research_agents.data.dated_text import read_events
+from trading_research_agents.data.parquet import read_trades
+from trading_research_agents.data.series import SeriesError, load_all
+from trading_research_agents.envelope.model import Envelope
+from trading_research_agents.llm.completer import Completer
+from trading_research_agents.llm.usage import BudgetSpentError, UsageLedger
+from trading_research_agents.readings import MACRO
+from trading_research_agents.readings.macro import macro_brief, returns_from_closes
+from trading_research_agents.readings.onchain import onchain_brief
+from trading_research_agents.readings.state import declared_state
+from trading_research_agents.surface import (
+    list_runs,
+    read_run_report,
+    search_ledger,
+    show_ladder,
+    show_ledger,
+)
+from trading_research_agents.surface.actions import (
+    ActionRefusedError,
+    arm_kill_switch,
+    demote,
+)
+from trading_research_agents.surface.confine import confine_all, roots_of
+from trading_research_agents.trading import (
+    KillSwitch,
+    Ladder,
+    RunReport,
+    StrategyConfig,
+)
+from trading_research_agents.trading.controls import Limits
+from trading_research_agents.trading.ladder import Tier
+
+NS_PER_MINUTE = 60 * 1_000_000_000
+
+
+class SessionError(ValueError):
+    """The session cannot start as configured."""
+
+
+@dataclass(frozen=True)
+class Figures:
+    """What the system measures about a dataset before any model sees it."""
+
+    instrument: str
+    rows: int
+    first_ts_ns: int
+    last_ts_ns: int
+    prints_per_minute: float
+    realised_vol_bps: float
+    turnover: Decimal
+    floor_outcome: str
+    floor_margin_bps: str
+    screen: ScreenFigures | None = None
+    observation: dict[str, Any] | None = None
+
+    def record(self) -> dict[str, Any]:
+        base = {} if self.screen is None else self.screen.record()
+        out = {
+            **base,
+            "instrument": self.instrument,
+            "rows": self.rows,
+            "prints_per_minute": round(self.prints_per_minute, 3),
+            "realised_vol_bps": round(self.realised_vol_bps, 3),
+            "turnover": str(self.turnover),
+            "cost_floor": self.floor_outcome,
+            "floor_margin_bps": self.floor_margin_bps,
+        }
+        if self.observation is not None:
+            out["observation"] = self.observation
+        return out
+
+
+@dataclass(frozen=True)
+class ScreenSettings:
+    """The screen's two thresholds, the operator's; `[agents.screen]` or these defaults."""
+
+    min_prints_per_minute: float = 1.0
+    volatile_above_bps: float = 50.0
+
+
+@dataclass(frozen=True)
+class SessionConfig:
+    strategy: StrategyConfig
+    envelope: Envelope
+    datasets: Mapping[str, Path]
+    out_dir: Path
+    completer_for: Callable[[str], Completer]
+    usage: UsageLedger
+    magnitude_bps: Decimal
+    ladder_path: Path
+    kill_file: Path | None = None
+    macro_series: Path | None = None
+    onchain_series: Path | None = None
+    events: Path | None = None
+    screen: ScreenSettings = field(default_factory=ScreenSettings)
+    observation: Path | None = None
+    resume: bool = False
+    auditor_steps: int = 6
+    # Told at each step: (step, status, summary). It observes; it decides nothing.
+    on_step: Callable[[str, str, str], None] | None = None
+    clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
+
+    def __post_init__(self) -> None:
+        if self.strategy.agents is None:
+            raise SessionError("a session needs [strategy].agent and [agents] in strategy.toml")
+        if not self.datasets:
+            raise SessionError("a session needs at least one dataset")
+        if self.magnitude_bps <= 0:
+            raise SessionError("magnitude_bps is a positive number of basis points")
+
+
+@dataclass
+class SessionResult:
+    session_id: str
+    figures: list[Figures]
+    kept: list[dict[str, Any]]
+    excluded: list[dict[str, Any]]
+    macro: dict[str, Any] | None
+    onchain: dict[str, Any] | None
+    reports: dict[str, RunReport]
+    risk: dict[str, Any] | None
+    limits_after: Limits
+    allocation: list[dict[str, Any]]
+    audit: dict[str, Any] | None
+    refusals: list[str]
+    stopped_by: str | None
+
+
+def figures_for(
+    instrument: str,
+    path: Path,
+    envelope: Envelope,
+    venue: str,
+    magnitude_bps: Decimal,
+    *,
+    screen: ScreenSettings,
+    observation: Path | None = None,
+) -> Figures:
+    figures = screen_figures(
+        instrument,
+        read_trades(path),
+        min_prints_per_minute=screen.min_prints_per_minute,
+        volatile_above_bps=screen.volatile_above_bps,
+    )
+    if figures.rows == 0:
+        raise SessionError(f"{instrument}: the dataset has no trades")
+    check = cost_floor(envelope, magnitude_bps, venue=venue)
+    observed = None
+    if observation is not None:
+        # Layer 1 on the same prints: the screen reads whether the declared event recurs
+        # here, with its counts and response, before it labels a regime.
+        report = observe(load_observation(observation), read_trades(path), dataset=str(path))
+        observed = {
+            "subject": report.observation.subject,
+            "recurrence": report.recurrence.value,
+            "events": report.events,
+            "measured": report.measured,
+            "events_per_subperiod": list(report.events_per_subperiod),
+            "response_bps": report.response_bps,
+            "horizon_bars": report.observation.horizon_bars,
+        }
+    return Figures(
+        instrument=instrument,
+        rows=figures.rows,
+        first_ts_ns=0,
+        last_ts_ns=0,
+        prints_per_minute=figures.prints_per_minute,
+        realised_vol_bps=figures.realised_vol_bps,
+        turnover=figures.turnover,
+        floor_outcome=check.outcome.value,
+        floor_margin_bps=str(check.margin_bps),
+        screen=figures,
+        observation=observed,
+    )
+
+
+def _minute_closes(path: Path) -> tuple[list[int], list[float]]:
+    closes: dict[int, float] = {}
+    for trade in read_trades(path):
+        closes[trade.ts_ns // NS_PER_MINUTE] = float(trade.price)
+    minutes = sorted(closes)
+    return [m * NS_PER_MINUTE for m in minutes], [closes[m] for m in minutes]
+
+
+class _Session:
+    def __init__(self, cfg: SessionConfig) -> None:
+        self.cfg = cfg
+        self.started = cfg.clock()
+        self.session_id = self.started.strftime("%Y%m%dT%H%M%S")
+        self.out = cfg.out_dir
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.refusals: list[str] = []
+        self.stopped_by: str | None = None
+        self.calls = 0
+        self._failures_in_a_row = 0
+
+    def ask(self, role: str, user: dict[str, Any], schema: dict[str, Any]) -> str | None:
+        """One call, recorded. A refusal of form or budget is a None the caller handles."""
+        if self.stopped_by is not None:
+            return None
+        recorded = self._recorded(role)
+        if recorded is not None:
+            self.calls += 1
+            return recorded
+        completer = self.cfg.completer_for(role)
+        text_user = json.dumps(user, sort_keys=True, default=str)
+        try:
+            done = completer.complete(system=prompt(role), user=text_user, schema=schema)
+        except BudgetSpentError as exc:
+            self.stopped_by = str(exc)
+            self.refusals.append(f"{role}: {exc}")
+            return None
+        except (RoleError, RuntimeError, OSError, ValueError) as exc:
+            self.refusals.append(f"{role}: {exc.__class__.__name__}: {exc}")
+            self._failures_in_a_row += 1
+            if self._failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
+                self.stopped_by = f"{self._failures_in_a_row} failed calls in a row"
+            return None
+        self._failures_in_a_row = 0
+        self.calls += 1
+        (self.out / f"{self.calls:02d}-{role}.json").write_text(
+            json.dumps(
+                {"role": role, "user": user, "response": done.text, "model": done.model},
+                indent=2,
+                sort_keys=True,
+                default=str,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return done.text
+
+    def _recorded(self, role: str) -> str | None:
+        """With --resume, an answer already on disk for this step is reused, not asked again."""
+        if not self.cfg.resume:
+            return None
+        path = self.out / f"{self.calls + 1:02d}-{role}.json"
+        if not path.is_file():
+            return None
+        try:
+            saved = json.loads(path.read_text("utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if saved.get("role") != role or not isinstance(saved.get("response"), str):
+            return None
+        self.refusals.append(f"{role}: reused the recorded answer ({path.name})")
+        return str(saved["response"])
+
+    def screen(self, figures: list[Figures]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        return screen_by_rule(figures)
+
+    def context(
+        self, reading: str, series_path: Path | None, reference: Path | None
+    ) -> dict[str, Any] | None:
+        """A measured brief over the operator's series, aligned as-of to a reference dataset, and
+        what the operator's thresholds declare on it. Read by the system; no model is asked."""
+        if series_path is None:
+            return None
+        try:
+            series = load_all(series_path)
+        except SeriesError as exc:
+            raise SessionError(f"{reading}: {exc}") from exc
+        times, closes = _minute_closes(reference) if reference is not None else ([], [])
+        at_ns = times[-1] if times else int(self.started.timestamp() * 1_000_000_000)
+        returns = returns_from_closes(times, closes) if times else []
+        if reading == MACRO:
+            events = read_events(self.cfg.events) if self.cfg.events is not None else ()
+            brief = macro_brief(series, at_ns=at_ns, times_ns=times, returns=returns, events=events)
+        else:
+            brief = onchain_brief(series, at_ns=at_ns, times_ns=times, returns=returns)
+        (self.out / f"{reading}-brief.json").write_text(
+            json.dumps(brief, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
+        )
+        return {"declared_state": declared_state(reading, brief), "read_by": "system"}
+
+    def analyse(self, instrument: str, path: Path, limits: Limits) -> RunReport:
+        s = self.cfg.strategy
+        a = s.agents
+        if a is None:  # pragma: no cover - SessionConfig refuses this
+            raise SessionError("no [agents]")
+        channel = next((c for c in self.cfg.envelope.channels if c.key == s.run.venue_key), None)
+        if channel is None:
+            raise SessionError(f"venue_key {s.run.venue_key!r} is not a channel in the envelope")
+        out = self.out / instrument
+        if self.cfg.resume and (out / "run.json").is_file():
+            # A run that reached the end of its data is a checkpoint; one that stopped early
+            # (a spent budget, five failed calls, a kill switch) is run again, and said so.
+            recorded = _report_from_disk(out, instrument)
+            if recorded.stopped_by is None:
+                self.refusals.append(f"{instrument}: reused the recorded run")
+                return recorded
+            self.refusals.append(
+                f"{instrument}: recorded run stopped by {recorded.stopped_by}; run again"
+            )
+        core = AgentStrategy(
+            self.cfg.completer_for("structure_lead"),
+            mechanism=a.mechanism,
+            lookback_bars=a.lookback_bars,
+            min_confidence=a.min_confidence,
+            decide_every_bars=a.decide_every_bars,
+        )
+        report = replay_instrument(
+            s,
+            channel,
+            instrument=instrument,
+            path=path,
+            core=core,
+            limits=limits,
+            kill_file=self.cfg.kill_file,
+            out=out,
+            label="session-replay",
+        )
+        if report.stopped_by and "token budget" in report.stopped_by:
+            self.stopped_by = report.stopped_by
+        return report
+
+    def risk(
+        self, reports: dict[str, RunReport], limits: Limits, ladder: Ladder
+    ) -> tuple[RiskRuling, Limits]:
+        """The written risk rule over what the system measured from each run; applied through the
+        action surface, which can only demote the ladder or arm the kill switch."""
+        measured = risk_brief(
+            [(name, self.out / name) for name in reports],
+            declared_ms=self.cfg.strategy.run.latency_ms,
+            claimed_bps=self.cfg.magnitude_bps,
+        )
+        ruling = risk_by_rule(measured, {name: r.stopped_by for name, r in reports.items()})
+        why = "; ".join(ruling.reasons)
+        try:
+            if ruling.decision == "demote" and ladder.tier is Tier.RESEARCH:
+                # Nothing below research: the ruling stands on the record and the ladder stays.
+                self.refusals.append(
+                    f"risk: demote ruled, the ladder is already at research; {why}"
+                )
+            elif ruling.decision == "demote":
+                demote(ladder, reason=why)
+            elif ruling.decision == "halt":
+                arm_kill_switch(KillSwitch(), reason=why, touch=self.cfg.kill_file)
+                self.stopped_by = self.stopped_by or f"risk rule halt: {why}"
+        except ActionRefusedError as exc:
+            self.refusals.append(f"risk: {exc}")
+        return ruling, limits
+
+    def allocate(self, kept: list[dict[str, Any]], limits: Limits) -> list[dict[str, Any]]:
+        return allocate_evenly(kept)
+
+    def audit(
+        self,
+        reports: dict[str, RunReport],
+        risk: Any,
+        allocation: list[dict[str, Any]],
+        ladder: Ladder,
+    ) -> dict[str, Any] | None:
+        usage = self.cfg.usage
+        by_role = usage.by_role()
+        round_trips = sum(r.round_trips for r in reports.values())
+        measured = audit_brief(
+            usage_path=usage.path,
+            round_trips=round_trips,
+            run_dir=None,
+            replay_dir=None,
+            ladder_path=self.cfg.ladder_path,
+        )
+        user = {
+            "measured": measured,
+            "runs": {
+                name: {
+                    "round_trips": r.round_trips,
+                    "net_bps_total": str(r.net_bps_total),
+                    "refused": r.refused,
+                    "stopped_by": r.stopped_by,
+                }
+                for name, r in reports.items()
+            },
+            "usage_by_role": by_role,
+            "tokens_total": usage.tokens,
+            "cost_total": str(usage.cost),
+            "tokens_per_round_trip": None if round_trips == 0 else usage.tokens / round_trips,
+            "risk_decision": None if risk is None else risk.decision,
+            "risk_reasons": [] if risk is None else list(risk.reasons),
+            "allocation": allocation,
+            "ladder_history": list(ladder.history),
+            "refusals": self.refusals,
+        }
+        out = self._audit_with_tools(user)
+        if out is None:
+            return None
+        record = {
+            "verdict": out.verdict,
+            "summary": out.summary,
+            "findings": out.findings,
+            "tokens_total": usage.tokens,
+            "cost_total": str(usage.cost),
+            "usage_by_role": by_role,
+        }
+        (self.out / "audit.json").write_text(
+            json.dumps(record, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
+        )
+        return record
+
+    def _audit_with_tools(self, user: dict[str, Any]) -> Any:
+        """The auditor may read any run, the ledger and the ladder before it answers."""
+        if self.stopped_by is not None:
+            return None
+        recorded = self._recorded(auditor.ROLE)
+        if recorded is not None:
+            self.calls += 1
+            try:
+                return auditor.parse(recorded)
+            except RoleError:
+                return None
+        # The model writes the paths these tools open, so they are held to the project, the
+        # session and the ladder's own directory, and never to a hidden file inside any of them.
+        tools = confine_all(
+            {
+                "read_run_report": read_run_report,
+                "show_ledger": show_ledger,
+                "search_ledger": search_ledger,
+                "list_runs": list_runs,
+                "show_ladder": show_ladder,
+            },
+            roots_of((Path.cwd(), self.out, self.cfg.ladder_path.parent)),
+        )
+        try:
+            loop = run_tool_loop(
+                completer=self.cfg.completer_for(auditor.ROLE),
+                system=prompt(auditor.ROLE),
+                question={
+                    **user,
+                    "session_dir": str(self.out),
+                    "ladder_path": str(self.cfg.ladder_path),
+                },
+                tools=tools,
+                answer_schema=auditor.SCHEMA,
+                max_steps=self.cfg.auditor_steps,
+            )
+        except ToolLoopError as exc:
+            self.refusals.append(f"auditor: {exc}")
+            return None
+        except (RoleError, RuntimeError, OSError, ValueError) as exc:
+            self.refusals.append(f"auditor: {exc.__class__.__name__}: {exc}")
+            return None
+        self.calls += 1
+        response = json.dumps(loop.answer, sort_keys=True)
+        (self.out / f"{self.calls:02d}-{auditor.ROLE}.json").write_text(
+            json.dumps(
+                {
+                    "role": auditor.ROLE,
+                    "user": user,
+                    "response": response,
+                    "steps": [s.record() for s in loop.steps],
+                    "calls": loop.calls,
+                },
+                indent=2,
+                sort_keys=True,
+                default=str,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        try:
+            return auditor.parse(response)
+        except RoleError as exc:
+            self.refusals.append(f"auditor: {exc}")
+            return None
